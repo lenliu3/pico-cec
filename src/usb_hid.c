@@ -83,7 +83,13 @@ void tud_resume_cb(void) {}
 //--------------------------------------------------------------------+
 
 static void send_hid_report(uint8_t key) {
-  // skip if hid is not ready yet
+  // Wait briefly for the endpoint rather than dropping the report. A key and its
+  // release are queued back to back for a self-releasing tap (see the Samsung
+  // vendor-button handling in cec-task.c); without this wait the release could be
+  // dropped while the press is still in flight, leaving the key stuck down.
+  for (int i = 0; i < 50 && !tud_hid_ready(); i++) {
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
   if (!tud_hid_ready())
     return;
 

@@ -3,6 +3,9 @@
 
 #include "blink.h"
 #include "ws2812.h"
+#include "cec-task.h"
+
+#define STATUS_LED_PIN 15
 
 TaskHandle_t xBlinkTask;
 
@@ -24,6 +27,8 @@ void blink_init(void) {
   gpio_init(PICO_DEFAULT_LED_PIN);
   gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
 #endif
+  gpio_init(STATUS_LED_PIN);
+  gpio_set_dir(STATUS_LED_PIN, GPIO_OUT);
 }
 
 void blink_set(blink_state_t state) {
@@ -58,9 +63,12 @@ void blink_task(void *param) {
     }
 
 #ifdef PICO_DEFAULT_LED_PIN
-    // heartbeat
-    gpio_put(PICO_DEFAULT_LED_PIN, state);
+    // Onboard LED as a CEC-connection indicator: solid once registered on the
+    // bus (logical address allocated), blinking while it is not.
+    gpio_put(PICO_DEFAULT_LED_PIN, cec_get_logical_address() != 0x0f ? true : state);
 #endif
+    // External status LED on GP15: same meaning, bright and at the work area.
+    gpio_put(STATUS_LED_PIN, cec_get_logical_address() != 0x0f ? true : state);
 
     // RGB
     if (state) {

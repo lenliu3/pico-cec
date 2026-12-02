@@ -76,6 +76,6 @@ typedef struct {
 void cec_frame_init(void);
 void cec_frame_get_stats(cec_frame_stats_t *stats);
 bool cec_frame_send(const cec_message_t *message);
-void cec_frame_recv(cec_message_t *message, uint8_t address);
+void cec_frame_recv(cec_message_t *message, uint8_t address, uint32_t timeout);
 
 #endif

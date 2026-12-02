@@ -16,13 +16,6 @@ static cec_frame_t rx_frame = {.message = &rx_message};
 static cec_frame_stats_t cec_stats;
 
 /**
- * Calculate next offset as time since boot.
- */
-static uint64_t time_next(uint64_t start, uint64_t next) {
-  return (next - (time_us_64() - start));
-}
-
-/**
  * Pull the CEC line high at the specified time.
  */
 static int64_t ack_high(alarm_id_t alarm, void *user_data) {
@@ -144,7 +137,7 @@ static void frame_rx_isr(uint gpio, uint32_t events) {
   }
 }
 
-void cec_frame_recv(cec_message_t *message, uint8_t address) {
+void cec_frame_recv(cec_message_t *message, uint8_t address, uint32_t timeout) {
   // printf("cec_frame_recv\n");
   rx_frame.address = address;
   rx_frame.state = CEC_FRAME_STATE_START_LOW;
@@ -155,7 +148,12 @@ void cec_frame_recv(cec_message_t *message, uint8_t address) {
   uint32_t notify = 0;
 
   /* Wait for an RX notification: RX_RX (default), RX_ABORT or RX_TX */
-  xTaskNotifyWaitIndexed(NOTIFY_RX, 0x00, 0xffffffff, &notify, portMAX_DELAY);
+  if (xTaskNotifyWaitIndexed(NOTIFY_RX, 0x00, 0xffffffff, &notify, timeout) == pdFALSE) {
+    // No frame within the timeout: stop listening and report nothing.
+    gpio_set_irq_enabled(CEC_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, false);
+    message->len = 0;
+    return;
+  }
 
   if (notify == NOTIFY_RX_TX) {
     gpio_set_irq_enabled(CEC_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, false);
@@ -177,75 +175,6 @@ void cec_frame_recv(cec_message_t *message, uint8_t address) {
   return;
 }
 
-static int64_t frame_tx_callback(alarm_id_t alarm, void *user_data) {
-  cec_frame_t *frame = (cec_frame_t *)user_data;
-  uint64_t low_time = 0;
-
-  switch (frame->state) {
-    case CEC_FRAME_STATE_START_LOW:
-      gpio_set_dir(CEC_PIN, GPIO_OUT);
-      frame->start = time_us_64();
-      frame->state = CEC_FRAME_STATE_START_HIGH;
-      return time_next(frame->start, 3700);
-    case CEC_FRAME_STATE_START_HIGH:
-      gpio_set_dir(CEC_PIN, GPIO_IN);
-      frame->state = CEC_FRAME_STATE_DATA_LOW;
-      return time_next(frame->start, 4500);
-    case CEC_FRAME_STATE_DATA_LOW:
-      gpio_set_dir(CEC_PIN, GPIO_OUT);
-      frame->start = time_us_64();
-      low_time = (frame->message->data[frame->byte] & (1 << frame->bit)) ? 600 : 1500;
-      frame->state = CEC_FRAME_STATE_DATA_HIGH;
-      return time_next(frame->start, low_time);
-    case CEC_FRAME_STATE_DATA_HIGH:
-      gpio_set_dir(CEC_PIN, GPIO_IN);
-      if (frame->bit--) {
-        frame->state = CEC_FRAME_STATE_DATA_LOW;
-      } else {
-        frame->byte++;
-        frame->state = CEC_FRAME_STATE_EOM_LOW;
-      }
-      return time_next(frame->start, 2400);
-    case CEC_FRAME_STATE_EOM_LOW:
-      gpio_set_dir(CEC_PIN, GPIO_OUT);
-      low_time = (frame->byte < frame->message->len) ? 1500 : 600;
-      frame->start = time_us_64();
-      frame->state = CEC_FRAME_STATE_EOM_HIGH;
-      return time_next(frame->start, low_time);
-    case CEC_FRAME_STATE_EOM_HIGH:
-      gpio_set_dir(CEC_PIN, GPIO_IN);
-      frame->state = CEC_FRAME_STATE_ACK_LOW;
-      return time_next(frame->start, 2400);
-    case CEC_FRAME_STATE_ACK_LOW:
-      gpio_set_dir(CEC_PIN, GPIO_OUT);
-      frame->start = time_us_64();
-      frame->state = CEC_FRAME_STATE_ACK_HIGH;
-      return time_next(frame->start, 600);
-    case CEC_FRAME_STATE_ACK_HIGH:
-      gpio_set_dir(CEC_PIN, GPIO_IN);
-      if (frame->byte < frame->message->len) {
-        frame->bit = 7;
-        frame->state = CEC_FRAME_STATE_DATA_LOW;
-        return time_next(frame->start, 2400);
-      } else {
-        frame->state = CEC_FRAME_STATE_ACK_WAIT;
-        // middle of safe sample period (0.85ms, 1.25ms)
-        return time_next(frame->start, (850 + 1250) / 2);
-      }
-    case CEC_FRAME_STATE_ACK_WAIT:
-      // handle follower sending ack
-      if (gpio_get(CEC_PIN) == false) {
-        frame->ack = true;
-      }
-      frame->state = CEC_FRAME_STATE_END;
-      return time_next(frame->start, 2400);
-    case CEC_FRAME_STATE_END:
-    default:
-      xTaskNotifyIndexedFromISR(xCECTask, NOTIFY_TX, 0, eNoAction, NULL);
-      return 0;
-  }
-}
-
 static bool frame_tx(const cec_message_t *message) {
   unsigned char i = 0;
 
@@ -260,24 +189,63 @@ static bool frame_tx(const cec_message_t *message) {
     }
   }
 
-  cec_frame_t frame = {.message = (cec_message_t *)message,
-                       .bit = 7,
-                       .byte = 0,
-                       .start = 0,
-                       .ack = false,
-                       .state = CEC_FRAME_STATE_START_LOW};
-  add_alarm_at(from_us_since_boot(time_us_64()), frame_tx_callback, &frame, true);
-  ulTaskNotifyTakeIndexed(NOTIFY_TX, pdTRUE, portMAX_DELAY);
-  // printf("high water mark = %lu\n", uxTaskGetStackHighWaterMark(xCECTask));
+  bool ack = false;
+  const unsigned int len = message->len;
+
+  // Bit-bang the whole frame with the scheduler suspended, so no task switch
+  // can stretch a bit time past the CEC window. Interrupts stay enabled (USB
+  // keeps running); their brief preemption is well inside CEC's ~200us
+  // per-bit tolerance. The alarm-driven state machine this replaces lost
+  // frames to scheduling jitter on this RP2350 build.
+  vTaskSuspendAll();
+
+  // Start bit: 3.7ms low, then released high to 4.5ms total.
+  gpio_set_dir(CEC_PIN, GPIO_OUT);
+  busy_wait_us(3700);
+  gpio_set_dir(CEC_PIN, GPIO_IN);
+  busy_wait_us(800);
+
+  for (unsigned int byte = 0; byte < len; byte++) {
+    uint8_t data = message->data[byte];
+    for (int bit = 7; bit >= 0; bit--) {
+      uint32_t low = (data & (1u << bit)) ? 600 : 1500;
+      gpio_set_dir(CEC_PIN, GPIO_OUT);
+      busy_wait_us(low);
+      gpio_set_dir(CEC_PIN, GPIO_IN);
+      busy_wait_us(2400 - low);
+    }
+
+    // EOM bit: 0 (1.5ms low) when more blocks follow, 1 (0.6ms low) on the last.
+    uint32_t eom_low = (byte < len - 1) ? 1500 : 600;
+    gpio_set_dir(CEC_PIN, GPIO_OUT);
+    busy_wait_us(eom_low);
+    gpio_set_dir(CEC_PIN, GPIO_IN);
+    busy_wait_us(2400 - eom_low);
+
+    // ACK bit: drive 0.6ms low then release; the follower pulls low to ack.
+    // Sample at ~1.05ms (inside the 0.85-1.25ms window) on the final block.
+    gpio_set_dir(CEC_PIN, GPIO_OUT);
+    busy_wait_us(600);
+    gpio_set_dir(CEC_PIN, GPIO_IN);
+    busy_wait_us(450);
+    if (byte == len - 1 && gpio_get(CEC_PIN) == false) {
+      ack = true;
+    }
+    busy_wait_us(1350);
+  }
+
+  xTaskResumeAll();
+
+  cec_frame_t frame = {.message = (cec_message_t *)message, .ack = ack};
   cec_log_frame(&frame, false);
 
-  if (frame.ack) {
+  if (ack) {
     cec_stats.tx_frames++;
   } else {
     cec_stats.tx_noack_frames++;
   }
 
-  return frame.ack;
+  return ack;
 }
 
 bool cec_frame_send(const cec_message_t *message) {
@@ -292,7 +260,7 @@ void cec_frame_get_stats(cec_frame_stats_t *stats) {
 
 void cec_frame_init(void) {
   gpio_init(CEC_PIN);
-  gpio_disable_pulls(CEC_PIN);
+  gpio_pull_up(CEC_PIN);  // internal pull-up (no external resistor)
   gpio_set_dir(CEC_PIN, GPIO_IN);
 
   gpio_set_irq_callback(&frame_rx_isr);

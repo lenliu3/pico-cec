@@ -274,12 +274,24 @@ void cec_task(void *param) {
   paddr = get_physical_address(&config);
   laddr = allocate_logical_address(&config);
 
+  // Claim active source on startup so the TV switches to this input and routes
+  // the remote here, like a dedicated media box.
+  if (paddr != 0x0000) {
+    active_addr = paddr;
+    image_view_on(laddr, 0x00);
+    active_source(laddr, paddr);
+  }
+
   while (true) {
     cec_message_t msg = {0x0};
     uint8_t key = HID_KEY_NONE;
-    uint8_t no_active = 0;
 
-    cec_frame_recv(&msg, laddr);
+    // Keep trying to join the bus while unregistered, so a connection that
+    // comes good after boot is picked up and the status LED reflects it live.
+    if (laddr == 0x0f) {
+      laddr = allocate_logical_address(&config);
+    }
+    cec_frame_recv(&msg, laddr, (laddr == 0x0f) ? pdMS_TO_TICKS(1000) : portMAX_DELAY);
 
     cec_message_t tx_msg;
     if (xQueueReceive(cec_tx_queue, &tx_msg, 0) == pdTRUE) {
@@ -330,12 +342,10 @@ void cec_task(void *param) {
           if (paddr == active_addr) {
             image_view_on(laddr, 0x00);
             active_source(laddr, paddr);
-            no_active = 0;
           }
           break;
         case CEC_ID_ACTIVE_SOURCE:
           active_addr = (msg.operand[0] << 8) | msg.operand[1];
-          no_active = 0;
           break;
         case CEC_ID_REPORT_PHYSICAL_ADDRESS:
           // On broadcast receive, do the same
@@ -348,12 +358,10 @@ void cec_task(void *param) {
           }
           break;
         case CEC_ID_REQUEST_ACTIVE_SOURCE:
-          no_active++;
-          if (paddr == active_addr || no_active > 2) {
-            image_view_on(laddr, 0x00);
-            active_source(laddr, paddr);
-            no_active = 0;
-          }
+          // Dedicated source: always claim so the TV routes the remote here.
+          active_addr = paddr;
+          image_view_on(laddr, 0x00);
+          active_source(laddr, paddr);
           break;
         case CEC_ID_SET_STREAM_PATH:
           if (paddr == ((msg.operand[0] << 8) | msg.operand[1])) {
@@ -362,7 +370,6 @@ void cec_task(void *param) {
             active_source(laddr, paddr);
             menu_state = true;
             menu_status(laddr, 0x00, menu_state);
-            no_active = 0;
             blink_set_blink(BLINK_STATE_GREEN_2HZ);
           }
           break;
@@ -396,7 +403,7 @@ void cec_task(void *param) {
           break;
         case CEC_ID_GIVE_DEVICE_POWER_STATUS:
           if (destination == laddr)
-            report_power_status(laddr, initiator, active_addr != paddr);
+            report_power_status(laddr, initiator, 0x00);  // always On: a bridge is never in standby
 #if 0
           /* Hack for Google Chromecast to force it sending V+/V- if no CEC TV is present */
           if (destination == 0)
@@ -436,6 +443,41 @@ void cec_task(void *param) {
           }
           break;
         case CEC_ID_USER_CONTROL_RELEASED:
+          if (destination == laddr) {
+            blink_set(BLINK_STATE_OFF);
+            key = HID_KEY_NONE;
+            xQueueSend(*q, &key, pdMS_TO_TICKS(10));
+          }
+          break;
+        case CEC_ID_VENDOR_REMOTE_BUTTON_DOWN: {
+          // Samsung (Anynet+) delivers some remote buttons here, not as a standard
+          // User Control Pressed, with the key in operand[0]. Map Return (0x91) to
+          // Backspace (Kodi's Back). The TV repeats this frame while the button is
+          // held, so send the key only on the first of a burst - otherwise one press
+          // steps back several levels; the release arrives as 0x8b (below). Log every
+          // code so the serial confirms what each button sends.
+          static TickType_t last_return = 0;
+          if (destination == laddr) {
+            cec_log_submitf("[Vendor Remote Button Down] 0x%02x"_LOG_BR, msg.operand[0]);
+            if (msg.operand[0] == 0x91) {  // CEC_USER_CONTROL_CODE_AN_RETURN
+              TickType_t now = xTaskGetTickCount();
+              if (now - last_return > pdMS_TO_TICKS(300)) {
+                // This TV sends no release (0x8b) for the vendor buttons, so a
+                // held key would stick. Emit a self-releasing tap: press then
+                // release, so one press is exactly one Back.
+                blink_set(BLINK_STATE_GREEN_ON);
+                key = HID_KEY_BACKSPACE;
+                xQueueSend(*q, &key, pdMS_TO_TICKS(10));
+                key = HID_KEY_NONE;
+                xQueueSend(*q, &key, pdMS_TO_TICKS(10));
+                blink_set(BLINK_STATE_OFF);
+              }
+              last_return = now;
+            }
+          }
+          break;
+        }
+        case CEC_ID_VENDOR_REMOTE_BUTTON_UP:
           if (destination == laddr) {
             blink_set(BLINK_STATE_OFF);
             key = HID_KEY_NONE;
